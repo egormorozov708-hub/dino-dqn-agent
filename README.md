@@ -1,195 +1,199 @@
 # 🦖 Dino DQN Agent
 
-**A neural network that plays the Chrome Dino game forever — trained from scratch in about one minute.**
+**Нейросеть, которая бесконечно играет в Chrome Dino — обучение с нуля примерно за одну минуту.**
 
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)
 ![Playwright](https://img.shields.io/badge/Playwright-Chromium-2EAD33?logo=playwright&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
-![Trained in](https://img.shields.io/badge/trained%20in-60s-success)
+![Trained in](https://img.shields.io/badge/%D0%BE%D0%B1%D1%83%D1%87%D0%B5%D0%BD%D0%B8%D0%B5-60%20%D1%81-success)
 
-This project learns to run the Chrome T-Rex runner — cacti, pterodactyls, ducking and
-all — using a **Double DQN** whose entire learning loop fits in a one-minute budget on
-CPU. The unseen trick is *time compression inside the browser*: instead of waiting for
-60 frames per second, the game's clock, renderer and even the network's forward pass are
-moved into JavaScript, so one Python round-trip collects thousands of transitions.
+Проект учит агента играть в раннер T-Rex из Chrome — кактусы, птеродактили, приседания
+и всё остальное — с помощью **Double DQN**, весь цикл обучения которого укладывается
+в одну минуту на CPU. Главный трюк — *сжатие времени внутри браузера*: вместо ожидания
+60 кадров в секунду игровые часы, отрисовка и даже прямой проход сети переносятся в
+JavaScript, поэтому один обмен данными с Python собирает тысячи переходов.
 
 ```text
-state (16) ──▶ Linear 128 ──▶ ReLU ──▶ Linear 128 ──▶ ReLU ──▶ Linear 3
-                                                                    │
-                                            nothing ◀───────────────┼───────────────▶ jump / duck
+состояние (16) ──▶ Linear 128 ──▶ ReLU ──▶ Linear 128 ──▶ ReLU ──▶ Linear 3
+                                                                      │
+                                            ничего ◀──────────────────┼────────────▶ прыжок / присесть
 ```
 
 ---
 
-## ✨ Highlights
+## ✨ Что здесь есть
 
-- **Learns from zero in ~60 s** — no pretrained weights, no GPU.
-- **Runs forever** — after training the greedy policy survives indefinitely (median
-  capped-run of 60,000 frames, i.e. 1000 game-seconds, across evaluation episodes).
-- **~5,000–13,000 game frames/second** during training (vs. 60 in real time) thanks to
-  batched, in-page rollouts.
-- **Full game**, not a toy: small/large cacti (including multi-cactus clusters),
-  pterodactyls at three heights, ducking, jump speed-drop, and accelerating difficulty.
-- **No pointless twitching** — a small inference-time Q-margin (`lazy`) keeps the dino
-  from jumping or crouching when it gains nothing.
-- **Verified** — JS↔PyTorch parity tests, integration invariants, and a statistical
-  evaluator.
+- **Учится с нуля за ~60 с** — без предобученных весов, без GPU.
+- **Играет бесконечно** — после обучения жадная политика выживает неограниченно долго
+  (медианный прогон 60 000 кадров, то есть 1000 игровых секунд, по эпизодам оценки).
+- **~5 000–13 000 игровых кадров в секунду** во время обучения (против 60 в реальном
+  времени) благодаря пакетным проходам прямо внутри страницы.
+- **Полноценная игра**, а не игрушка: маленькие и большие кактусы (в том числе их
+  группы), птеродактили на трёх высотах, приседание, ускоренное падение в прыжке и
+  растущая сложность.
+- **Без бессмысленного дёрганья** — небольшой запас по Q-значению (`lazy`) на этапе
+  вывода не даёт динозаврику прыгать или приседать, когда это ничего не даёт.
+- **Проверено** — тесты паритета JS↔PyTorch, интеграционные инварианты и статистический
+  оценщик.
 
 ---
 
-## 🚀 Quick start
+## 🚀 Быстрый старт
 
 ```bash
 pip install -r requirements.txt
-python -m playwright install chromium   # or just use system Chrome (channel="chrome")
+python -m playwright install chromium   # или просто использовать системный Chrome (channel="chrome")
 
-python play.py                          # watch the dino run (visible browser, real time)
+python play.py                          # посмотреть, как бежит динозаврик (видимый браузер, реальное время)
 ```
 
-The repository already ships with trained weights (`dino_dqn_best.pt`), so `play.py`
-works immediately. Want to train your own from scratch?
+Репозиторий уже поставляется с обученными весами (`dino_dqn_best.pt`), поэтому `play.py`
+работает сразу. Хотите обучить свою модель с нуля?
 
 ```bash
-python train.py                 # 60-second budget (default)
-python train.py --seconds 120   # longer run
-python eval.py --episodes 40    # statistical survival check
+python train.py                 # бюджет 60 секунд (по умолчанию)
+python train.py --seconds 120   # более долгий прогон
+python eval.py --episodes 40    # статистическая проверка выживаемости
 ```
 
 ---
 
-## 🧠 How it learns so fast
+## 🧠 Почему он учится так быстро
 
-The game is driven by `requestAnimationFrame` and `performance.now()` at 60 Hz. Waiting
-for real frames would make a one-minute budget hopeless, so the environment **moves time
-inside the page** (see `dino_env.py`):
+Игра управляется через `requestAnimationFrame` и `performance.now()` на частоте 60 Гц.
+Ожидание реальных кадров сделало бы минуту безнадёжной, поэтому среда **управляет
+временем внутри страницы** (см. `dino_env.py`):
 
-1. `performance.now()` is replaced with a **virtual clock** we advance ourselves.
-2. `scheduleNextUpdate()` is stubbed, so the game stops scheduling its own frames — we
-   call `runner.update()` in a tight loop.
-3. Canvas painting is disabled during training (the agent needs state, not pixels).
-4. The **policy network's forward pass runs in JavaScript** too, so a single
-   `page.evaluate` returns a whole batch of transitions. Python only performs the
-   gradient updates.
+1. `performance.now()` заменяется на **виртуальные часы**, которые двигаем мы сами.
+2. `scheduleNextUpdate()` заглушается — игра перестаёт планировать собственные кадры,
+   а мы вызываем `runner.update()` в плотном цикле.
+3. Отрисовка на холст во время обучения отключается (агенту нужно состояние, а не
+   пиксели).
+4. **Прямой проход сети-политики выполняется прямо в JavaScript** — поэтому один вызов
+   `page.evaluate` возвращает целую пачку переходов. Python выполняет только
+   обновление градиентов.
 
-Result: a handful of environment frames per millisecond, which is what makes the
-one-minute claim real.
+Результат: несколько игровых кадров за миллисекунду — именно это делает заявление про
+одну минуту реальным.
 
-### Learning ingredients
+### Ингредиенты обучения
 
-| Component | Choice |
+| Компонент | Выбор |
 | --- | --- |
-| Algorithm | Double DQN (online picks the action, target scores it) |
-| Network | MLP `16 → 128 → 128 → 3` (ReLU) |
-| Replay | uniform circular buffer, `150k` transitions |
-| Target net | synced every `1,500` learn steps |
-| Returns | n-step (`n=3`), bootstrap discounted by `γⁿ` and masked on terminal |
-| Loss | Huber (smooth L1), grad-norm clipping at `10` |
-| Exploration | ε-greedy, `1.0 → 0.05` over the budget |
-| Curriculum | episode start speed sampled uniformly in `[6.0, 12.0]` |
+| Алгоритм | Double DQN (действие выбирает online-сеть, оценивает target-сеть) |
+| Сеть | MLP `16 → 128 → 128 → 3` (ReLU) |
+| Опыт | равномерный кольцевой буфер, `150k` переходов |
+| Target-сеть | синхронизируется каждые `1 500` шагов обучения |
+| Возвраты | n-шаговые (`n=3`), bootstrap дисконтируется на `γⁿ` и обнуляется на терминале |
+| Функция потерь | Huber (smooth L1), клиппинг нормы градиента на `10` |
+| Исследование | ε-жадная стратегия, `1.0 → 0.05` по ходу бюджета |
+| Curriculum | стартовая скорость эпизода выбирается равномерно из `[6.0, 12.0]` |
 
 ---
 
-## 👀 Observation — 16 features
+## 👀 Наблюдение — 16 признаков
 
-Every value is normalized to `[0, 1]`. Features `14` and `15` are what let the agent tell
-*"I am rising over the cactus"* apart from *"I am descending into it"* — without them the
-policy jumps too early and lands on the obstacle.
+Каждое значение нормализовано в `[0, 1]`. Именно признаки `14` и `15` позволяют агенту
+отличить *«я поднимаюсь над кактусом»* от *«я падаю в него»* — без них политика прыгает
+слишком рано и приземляется на препятствие.
 
-| # | Feature | # | Feature |
+| # | Признак | # | Признак |
 | --- | --- | --- | --- |
-| 0 | obstacle present | 8 | dino ducking |
-| 1 | frames until contact | 9 | dino height above ground |
-| 2 | obstacle width | 10 | distance to 2nd obstacle |
-| 3 | obstacle height | 11 | 2nd obstacle is a pterodactyl |
-| 4 | obstacle is a pterodactyl | 12 | obstacle count |
-| 5 | obstacle vertical position | 13 | distance ran |
-| 6 | speed | 14 | vertical clearance vs obstacle |
-| 7 | dino airborne | 15 | jump velocity (rising / falling) |
+| 0 | есть препятствие | 8 | динозавр приседает |
+| 1 | кадров до столкновения | 9 | высота динозавра над землёй |
+| 2 | ширина препятствия | 10 | расстояние до 2-го препятствия |
+| 3 | высота препятствия | 11 | 2-е препятствие — птеродактиль |
+| 4 | препятствие — птеродактиль | 12 | количество препятствий |
+| 5 | вертикальная позиция препятствия | 13 | пройденная дистанция |
+| 6 | скорость | 14 | вертикальный зазор до препятствия |
+| 7 | динозавр в прыжке | 15 | скорость прыжка (растёт / падает) |
 
-## 🎮 Actions — 3
+## 🎮 Действия — 3
 
-| Action | Name | Behavior |
+| Действие | Название | Поведение |
 | --- | --- | --- |
-| `0` | nothing | stand / stop crouching |
-| `1` | jump | start a jump (ignored while airborne) |
-| `2` | duck | crouch when grounded, speed-drop when airborne |
+| `0` | nothing | стоять / прекратить приседание |
+| `1` | jump | начать прыжок (игнорируется, пока в воздухе) |
+| `2` | duck | присесть на земле; ускорить падение в воздухе |
 
-## 🏆 Reward
+## 🏆 Награда
 
-| Event | Reward |
+| Событие | Награда |
 | --- | --- |
-| Alive (per frame) | `+0.1` |
-| Death | `-1.0` |
-| Holding a no-op action | `-0.05` |
-| Jumping with nothing on screen | `-0.01` |
-| Crouching with no pterodactyl | `-0.01` |
+| Жив (за кадр) | `+0.1` |
+| Смерть | `-1.0` |
+| Удержание бесполезного действия | `-0.05` |
+| Прыжок, когда на экране ничего нет | `-0.01` |
+| Приседание без птеродактиля | `-0.01` |
 
-n-step returns (`n=3`) propagate the death signal back through the network in a single
-update instead of one decision at a time.
+n-шаговые возвраты (`n=3`) доносят сигнал смерти назад через сеть за одно обновление,
+а не по одному решению за раз.
 
 ---
 
-## 📊 Results
+## 📊 Результаты
 
-Greedy evaluation on the freshly trained policy (`python eval.py --episodes 20`), start
-speed `6.0`, frame cap 60,000 (= considered "survived"):
+Жадная оценка только что обученной политики (`python eval.py --episodes 20`), стартовая
+скорость `6.0`, лимит 60 000 кадров (= считается «выжил»):
 
-| Metric | Value |
+| Метрика | Значение |
 | --- | --- |
-| Survived (cap) | **16 / 20** |
-| Median frames | **60,000** (= 1000 game-seconds) |
-| Mean frames | 48,784 |
-| Min / Max | 3,882 / 60,000 |
-| Throughput | ~5,000–13,000 frames/sec |
+| Выжил (до лимита) | **16 / 20** |
+| Медиана кадров | **60 000** (= 1000 игровых секунд) |
+| Среднее кадров | 48 784 |
+| Мин / Макс | 3 882 / 60 000 |
+| Скорость | ~5 000–13 000 кадров/с |
 
-A single lucky 60k-frame run is not proof of *infinite*; a high **median** over many fresh
-obstacle sequences is — which is exactly what `eval.py` reports.
+Один удачный прогон на 60k кадров — не доказательство *бесконечности*; им является
+высокая **медиана** по множеству свежих последовательностей препятствий — именно её и
+показывает `eval.py`.
 
 ---
 
-## 🗂️ Project layout
+## 🗂️ Структура проекта
 
-| File | Purpose |
+| Файл | Назначение |
 | --- | --- |
 | `dino_model.py` | DQN MLP `16 → 128 → 128 → 3` |
-| `dino_agent.py` | Replay buffer, Double-DQN update, epsilon-greedy |
-| `dino_env.py` | Playwright environment: state features, actions, fast in-page rollout |
-| `dino_setup.py` | Local HTTP server + browser launch helpers |
-| `train.py` | Training loop with a wall-clock budget |
-| `play.py` | Run the trained agent (watches the game) |
-| `eval.py` | Statistical evaluation (median over many episodes) |
-| `bench.py` | Throughput benchmark |
-| `test_env.py` | Environment / network-parity micro-tests |
-| `check_all.py` | Deep integration invariants (buffer, reset, n-step, parity) |
-| `game/` | Vendored copy of the Chrome Dino easter egg |
-| `.attachments/` | Reference write-up (`T-Rex_Q-learning_full`) that inspired the approach |
+| `dino_agent.py` | Replay-буфер, обновление Double DQN, ε-жадная стратегия |
+| `dino_env.py` | Среда на Playwright: признаки состояния, действия, быстрый rollout в странице |
+| `dino_setup.py` | Локальный HTTP-сервер + помощники запуска браузера |
+| `train.py` | Цикл обучения с бюджетом по реальному времени |
+| `play.py` | Запуск обученного агента (просмотр игры) |
+| `eval.py` | Статистическая оценка (медиана по множеству эпизодов) |
+| `bench.py` | Бенчмарк пропускной способности |
+| `test_env.py` | Микротесты среды и паритета сетей |
+| `check_all.py` | Глубокие интеграционные инварианты (буфер, сброс, n-step, паритет) |
+| `game/` | Вендоренная копия пасхалки Chrome Dino |
+| `.attachments/` | Референсная статья (`T-Rex_Q-learning_full`), вдохновившая подход |
 
 ---
 
-## 🧪 Verify it yourself
+## 🧪 Проверьте сами
 
 ```bash
-python test_env.py     # single-frame env, batched rollout, JS/PyTorch parity
-python check_all.py    # integration invariants across env / agent / buffer
-python bench.py        # frames-per-second throughput
+python test_env.py     # пошаговая среда, пакетный rollout, паритет JS/PyTorch
+python check_all.py    # интеграционные инварианты: среда / агент / буфер
+python bench.py        # пропускная способность в кадрах в секунду
 ```
 
-`test_env.py` asserts the in-page JS network matches PyTorch to within ~1e-6, and
-`check_all.py` checks episode-reset state, action/reward wiring, replay wrap-around,
-checkpoint schema and n-step bootstrap coefficients.
+`test_env.py` проверяет, что JS-сеть внутри страницы совпадает с PyTorch с точностью
+~1e-6, а `check_all.py` проверяет состояние после сброса эпизода, связку действий и
+наград, закольцовывание replay-буфера, схему чекпоинта и n-шаговые коэффициенты
+bootstrap.
 
 ---
 
-## ⚠️ Notes
+## ⚠️ Примечания
 
-- Chrome is launched via Playwright with `channel="chrome"`; any recent Chrome/Chromium
-  works.
-- `game/` is a vendored copy of the Chrome offline easter egg and keeps its original
-  `LICENSE`. All credit for the game goes to the Chromium authors.
-- Training and evaluation are CPU-only and deterministic given a fixed `--seed`.
+- Chrome запускается через Playwright с `channel="chrome"`; подойдёт любой свежий
+  Chrome/Chromium.
+- `game/` — вендоренная копия офлайн-пасхалки Chrome и сохраняет свою оригинальную
+  `LICENSE`. Вся заслуга за игру принадлежит авторам Chromium.
+- Обучение и оценка работают только на CPU и детерминированы при фиксированном `--seed`.
 
-## 📄 License
+## 📄 Лицензия
 
-The agent code in this repository is released under the MIT License. The vendored
-`game/` directory is covered by its own `LICENSE` file.
+Код агента в этом репозитории распространяется под лицензией MIT. Вендоренная папка
+`game/` покрывается собственным файлом `LICENSE`.
