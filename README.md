@@ -2,11 +2,11 @@
 
 **Нейросеть, которая бесконечно играет в Chrome Dino — обучение с нуля примерно за одну минуту.**
 
-![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)
-![Playwright](https://img.shields.io/badge/Playwright-Chromium-2EAD33?logo=playwright&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-blue)
-![Trained in](https://img.shields.io/badge/%D0%BE%D0%B1%D1%83%D1%87%D0%B5%D0%BD%D0%B8%D0%B5-60%20%D1%81-success)
+![Язык](https://img.shields.io/badge/%D0%AF%D0%B7%D1%8B%D0%BA-Python%203.14-3776AB?logo=python&logoColor=white)
+![Фреймворк](https://img.shields.io/badge/%D0%A4%D1%80%D0%B5%D0%B9%D0%BC%D0%B2%D0%BE%D1%80%D0%BA-PyTorch-EE4C2C?logo=pytorch&logoColor=white)
+![Браузер](https://img.shields.io/badge/%D0%91%D1%80%D0%B0%D1%83%D0%B7%D0%B5%D1%80-Playwright-2EAD33?logo=playwright&logoColor=white)
+![Лицензия](https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue)
+![Обучение](https://img.shields.io/badge/%D0%9E%D0%B1%D1%83%D1%87%D0%B5%D0%BD%D0%B8%D0%B5-60%20%D1%81-success)
 
 Проект учит агента играть в раннер T-Rex из Chrome — кактусы, птеродактили, приседания
 и всё остальное — с помощью **Double DQN**, весь цикл обучения которого укладывается
@@ -167,6 +167,18 @@ n-шаговые возвраты (`n=3`) доносят сигнал смерт
 | `check_all.py` | Глубокие интеграционные инварианты (буфер, сброс, n-step, паритет) |
 | `game/` | Вендоренная копия пасхалки Chrome Dino |
 | `.attachments/` | Референсная статья (`T-Rex_Q-learning_full`), вдохновившая подход |
+
+---
+
+## 📚 Материалы о проекте (по-русски)
+
+Подробные пояснительные документы лежат в корне репозитория:
+
+| Документ | Содержание |
+| --- | --- |
+| [Подготовка.txt](Подготовка.txt) | **Часть 1** — ответы на вопросы: суть проекта, в чём уникальность, какая модель и сеть использовались |
+| [Подготовка2.txt](Подготовка2.txt) | **Часть 2** — краткое описание каждого файла проекта (1–3 строки) |
+| [Подготовка3.txt](Подготовка3.txt) | **Часть 3** — максимально подробный разбор каждого файла и его строк |
 
 ---
 
