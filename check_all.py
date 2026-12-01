@@ -1,13 +1,17 @@
 """Deep integration checks for the Dino agent: invariants across every layer.
 
-Run: python check_all.py
-Asserts game/env/agent invariants that the micro-tests do not cover:
-episode reset state, action validity, reward wiring, replay-buffer wrap-around,
-checkpoint schema, and JS/PyTorch parity over many random states.
+Run: python check_all.py            # live wayou.github.io page
+     python check_all.py --mirror   # offline exact wayou mirror (CI)
+
+Asserts game/env/agent invariants that the micro-tests do not cover: episode
+reset state, keyboard-only action semantics, reward wiring, replay-buffer
+wrap-around, n-step bootstraps, checkpoint schema, and JS/PyTorch parity over
+many random states.
 """
 
 from __future__ import annotations
 
+import argparse
 import tempfile
 from pathlib import Path
 
@@ -22,7 +26,7 @@ from dino_env import (
     FastDinoEnv,
 )
 from dino_model import DQN
-from dino_setup import game_server, launch_browser, new_game_page
+from dino_setup import game_url, launch_browser, new_game_page
 from playwright.sync_api import sync_playwright
 
 FAILS: list[str] = []
@@ -37,7 +41,13 @@ def check(cond: bool, msg: str) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mirror", action="store_true",
+                        help="use the offline exact wayou mirror")
+    args = parser.parse_args()
+
     check(len(ACTIONS) == NUM_ACTIONS == 3, "action space is 3")
+    check(ACTIONS == ("nothing", "jump", "duck"), "action names are keys")
 
     # --- replay buffer wrap-around -------------------------------------
     buf = ReplayBuffer(capacity=10, state_dim=STATE_DIM)
@@ -70,33 +80,77 @@ def main() -> None:
     check(ck["state_dim"] == STATE_DIM and ck["num_actions"] == NUM_ACTIONS,
           "checkpoint dims match")
 
-    with game_server() as url, sync_playwright() as p:
+    url = game_url(prefer_mirror=args.mirror)
+    with sync_playwright() as p:
         browser = launch_browser(p, headless=True)
         page = new_game_page(browser, url)
         fast = FastDinoEnv(page)
 
         # --- episode reset invariants ----------------------------------
-        page.evaluate("() => window.__env ? window.__env.reset() : null")
-        page.evaluate("() => window.__fast.reset()")
+        fast.reset()
         st = page.evaluate("""() => {
             const r = window.Runner.instance_;
             return { xPos: r.tRex.xPos, startX: r.tRex.config.START_X_POS,
                      yPos: r.tRex.yPos, ground: r.tRex.groundYPos,
                      crashed: r.crashed, playing: r.playing,
-                     w: r.containerEl ? r.containerEl.style.width : null,
-                     height: r.dimensions.HEIGHT };
+                     activated: r.activated, intro: r.playingIntro,
+                     jumping: r.tRex.jumping, ducking: r.tRex.ducking,
+                     runningTime: r.runningTime, speed: r.currentSpeed };
         }""")
         check(st["xPos"] == st["startX"], f"reset xPos == START_X_POS ({st['xPos']})")
         check(st["yPos"] == st["ground"], "reset yPos == groundYPos")
         check(st["crashed"] is False and st["playing"] is True, "reset alive & playing")
-        check(st["w"] == f"{600}px", f"container widened ({st['w']})")
+        check(st["activated"] is True and st["intro"] is False,
+              "reset skips intro but keeps the world moving")
+        check(st["jumping"] is False and st["ducking"] is False,
+              "reset starts grounded and standing")
+
+        # --- keyboard action semantics ---------------------------------
+        # Jump: Space lifts the dino, then it lands by itself.
+        page.evaluate("() => window.__fast.act(1)")
+        check(page.evaluate("() => Runner.instance_.tRex.jumping") is True,
+              "Space starts a jump")
+        for _ in range(45):
+            page.evaluate("() => { window.__vt += 1000/60; "
+                          "Runner.instance_.update(); }")
+        check(page.evaluate("() => Runner.instance_.tRex.jumping") is False,
+              "dino lands after a full jump")
+
+        # Duck: ArrowDown crouches on the ground and releases cleanly.
+        page.evaluate("() => window.__fast.act(2)")
+        check(page.evaluate("() => Runner.instance_.tRex.ducking") is True,
+              "ArrowDown crouches on the ground")
+        page.evaluate("() => window.__fast.act(0)")
+        check(page.evaluate("() => Runner.instance_.tRex.ducking") is False,
+              "releasing ArrowDown stands the dino up")
+
+        # Speed-drop: ArrowDown while airborne is not a crouch.
+        fast.reset()
+        page.evaluate("() => window.__fast.act(1)")
+        for _ in range(6):
+            page.evaluate("() => { window.__vt += 1000/60; "
+                          "Runner.instance_.update(); }")
+        drop = page.evaluate("""() => {
+            const d = Runner.instance_.tRex;
+            window.__fast.act(2);
+            return { speedDrop: d.speedDrop, jumping: d.jumping,
+                     ducking: d.ducking };
+        }""")
+        check(drop["speedDrop"] is True and drop["jumping"] is True
+              and drop["ducking"] is False,
+              "ArrowDown in the air triggers a speed-drop, not a crouch")
+        page.evaluate("() => window.__fast.act(0)")
 
         # --- rollout action/reward invariants --------------------------
         net = DQN(STATE_DIM, NUM_ACTIONS)
         fast.set_weights(net.state_dict())
+        fast.set_death_penalty(-1.0)
         fast.set_reward(0.1, -0.05)
-        fast.set_duck_waste(-0.01)
-        fast.set_jump_waste(-0.01)
+        fast.set_duck_waste(-0.5)
+        fast.set_jump_waste(-0.5)
+        fast.set_air_waste(-0.03)
+        fast.set_duck_hold_waste(-0.03)
+        fast.set_waste_distances(200, 300, 300, 300)
         fast.set_nstep(0.99, 3)
         fast.set_start_speed(6.0)
         for _ in range(5):
@@ -149,12 +203,25 @@ def main() -> None:
         check(isinstance(ev["frames"], int) and ev["frames"] >= 0,
               "evaluate returns frame count")
         check(ev["crashed"] in (True, False), "evaluate crashed is bool")
+        for k in ("airborne", "duck", "jumps", "ducks", "speedDrops",
+                  "unnecessaryJumps", "unnecessaryDucks"):
+            check(k in ev, f"evaluate reports '{k}'")
 
         # --- reward config actually wired ------------------------------
         page.evaluate("() => { window.__aliveReward = 7.0; }")
         out = fast.rollout([1] * 10, epsilon=1.0)
         check(out["rewards"].max() > 1.0, "alive_reward config affects rollout")
-        fast.set_reward(0.1, -0.05)
+
+        # --- waste penalties actually wired ----------------------------
+        fast.set_reward(0.1, 0.0)
+        fast.set_jump_waste(0.0)
+        fast.set_air_waste(0.0)
+        fast.set_start_speed(6.0)
+        base = fast.rollout([1] * 3000, epsilon=1.0)["rewards"].sum()
+        fast.set_jump_waste(-5.0)
+        fast.set_air_waste(-5.0)
+        penalised = fast.rollout([1] * 3000, epsilon=1.0)["rewards"].sum()
+        check(penalised < base, "jump/air waste penalties lower the return")
 
         browser.close()
 

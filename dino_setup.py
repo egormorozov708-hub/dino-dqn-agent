@@ -1,71 +1,87 @@
-"""Shared setup helpers: local game server and Playwright browser launch."""
+"""Browser setup and game URL selection.
+
+The agent plays the *real* ``wayou/t-rex-runner`` page by default:
+
+    https://wayou.github.io/t-rex-runner/
+
+Tests, CI and offline runs use the exact local mirror checked in under
+``vendor/wayou`` (same upstream commit, unmodified sources). Nothing here
+serves, patches or re-implements the game: the page stays the game's own page,
+and the agent only talks to it through synthetic keyboard events.
+
+``chrome://dino`` cannot be automated: Playwright refuses to navigate to
+``chrome://`` URLs and extensions cannot inject scripts there. Use it only for
+a manual side-by-side comparison.
+"""
 
 from __future__ import annotations
 
-import contextlib
-import socket
-import subprocess
-import sys
-import time
+import os
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-GAME_URL = "http://127.0.0.1:8000/game/index.html"
-SERVER_PORT = 8000
+VENDOR_DIR = PROJECT_ROOT / "vendor" / "wayou"
+LIVE_URL = "https://wayou.github.io/t-rex-runner/"
+MIRROR_INDEX = VENDOR_DIR / "index.html"
+
+DEFAULT_VIEWPORT = {"width": 800, "height": 600}
 
 
-def _port_open(host: str, port: int) -> bool:
-    with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
-        sock.settimeout(0.25)
-        return sock.connect_ex((host, port)) == 0
+def mirror_url() -> str:
+    """Return the ``file://`` URL of the checked-in wayou mirror."""
+    if not MIRROR_INDEX.exists():
+        raise RuntimeError(
+            f"Local wayou mirror is missing: {MIRROR_INDEX}. "
+            "Restore the vendor/wayou directory or pass the live URL."
+        )
+    return MIRROR_INDEX.as_uri()
 
 
-@contextlib.contextmanager
-def game_server(port: int = SERVER_PORT):
-    """Serve the project directory over HTTP for the duration of the block.
+def game_url(prefer_mirror: bool = False) -> str:
+    """Choose the game URL.
 
-    Reuses an already-running server on the port; otherwise starts one.
+    Priority: ``DINO_URL`` environment variable, then the local mirror when
+    ``prefer_mirror`` is true, otherwise the live wayou page.
     """
-    if _port_open("127.0.0.1", port):
-        yield f"http://127.0.0.1:{port}/game/index.html"
-        return
-
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(port)],
-        cwd=str(PROJECT_ROOT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(40):
-            if _port_open("127.0.0.1", port):
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError(f"Local game server failed to start on port {port}")
-        yield f"http://127.0.0.1:{port}/game/index.html"
-    finally:
-        proc.terminate()
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=5)
+    override = os.environ.get("DINO_URL")
+    if override:
+        return override
+    return mirror_url() if prefer_mirror else LIVE_URL
 
 
 def launch_browser(playwright, headless: bool = True):
-    """Launch a Chrome-family browser that can run the Dino game."""
-    return playwright.chromium.launch(
-        channel="chrome",
-        headless=headless,
-        args=["--disable-gpu", "--disable-extensions", "--mute-audio"],
-    )
+    """Launch a Chrome-family browser that can run the Dino game.
+
+    Prefers the system Google Chrome (what the project was developed against)
+    and falls back to Playwright's bundled Chromium, which is what CI installs.
+    """
+    args = [
+        "--disable-gpu",
+        "--disable-extensions",
+        "--mute-audio",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if os.name != "nt":
+        args.append("--no-sandbox")
+
+    try:
+        return playwright.chromium.launch(
+            channel="chrome", headless=headless, args=args
+        )
+    except Exception:
+        return playwright.chromium.launch(headless=headless, args=args)
 
 
 def new_game_page(browser, url: str, width: int = 800, height: int = 600):
-    """Open the game page and wait until Runner.instance_ exists."""
-    page = browser.new_page(viewport={"width": width, "height": height})
-    page.goto(url, wait_until="load")
+    """Open the game page and wait until ``Runner.instance_`` is ready."""
+    page = browser.new_page(
+        viewport={"width": width, "height": height}
+    )
+    page.goto(url, wait_until="load", timeout=30000)
     page.wait_for_function(
         "() => window.Runner && window.Runner.instance_ "
         "&& window.Runner.instance_.horizon && window.Runner.instance_.tRex",
-        timeout=20000,
+        timeout=30000,
     )
     return page

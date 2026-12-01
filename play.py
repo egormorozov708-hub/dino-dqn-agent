@@ -1,12 +1,15 @@
-"""Run the trained Dino agent, ideally forever.
+"""Run the trained Dino agent in the real game, ideally forever.
 
-Loads ``dino_dqn_best.pt`` and drives the real game with a greedy policy and no
-step budget. By default the browser window is visible so you can watch the dino run.
+This is the *real-time* path: the wayou page keeps its own animation loop and
+paints normally, the container expands with the game's own intro, and the
+agent only dispatches Space / ArrowDown keys from a 60 Hz loop. Nothing is
+sped up and no virtual clock is installed, so what you see is exactly what the
+game draws.
 
     python play.py                     # visible, real time, runs until you stop it
-    python play.py --max-frames 500000 # safety cap
+    python play.py --max-frames 10000  # safety cap on decisions
     python play.py --headless          # no window
-    python play.py --turbo             # as fast as possible (no real-time pacing)
+    python play.py --mirror            # play the offline exact mirror
 """
 
 from __future__ import annotations
@@ -16,9 +19,9 @@ import sys
 import time
 from pathlib import Path
 
-from dino_env import NUM_ACTIONS, STATE_DIM, FastDinoEnv
+from dino_env import LiveDinoEnv, NUM_ACTIONS, STATE_DIM
 from dino_model import DQN
-from dino_setup import game_server, launch_browser, new_game_page
+from dino_setup import game_url, launch_browser, new_game_page
 from playwright.sync_api import sync_playwright
 
 MODEL_PATH = Path("dino_dqn_best.pt")
@@ -30,11 +33,18 @@ def main() -> None:
     parser.add_argument("--headless", action="store_true",
                         help="run without a visible window")
     parser.add_argument("--turbo", action="store_true",
-                        help="no real-time pacing; run as fast as the machine allows")
+                        help="poll as fast as possible (the game still runs in "
+                             "real time; this only reduces reaction latency)")
     parser.add_argument("--max-frames", type=int, default=0,
-                        help="safety cap on frames (0 = unlimited)")
+                        help="safety cap on decisions (0 = unlimited)")
     parser.add_argument("--start-speed", type=float, default=6.0,
                         help="episode start speed (game default is 6.0)")
+    parser.add_argument("--lazy", type=float, default=0.4,
+                        help="greedy Q-margin before a non-nothing action is taken")
+    parser.add_argument("--duck-only-bird", action="store_true",
+                        help="never crouch unless the nearest obstacle is a bird")
+    parser.add_argument("--mirror", action="store_true",
+                        help="play the offline exact wayou mirror")
     args = parser.parse_args()
 
     model_path = Path(args.model)
@@ -42,57 +52,64 @@ def main() -> None:
         print(f"No trained model at {model_path}. Run: python train.py")
         sys.exit(1)
 
-    # Load weights into a local network just to get the state dict.
     net = DQN(STATE_DIM, NUM_ACTIONS)
     import torch
     checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
     net.load_state_dict(checkpoint["online"])
 
-    with game_server() as url, sync_playwright() as p:
+    url = game_url(prefer_mirror=args.mirror)
+    with sync_playwright() as p:
         browser = launch_browser(p, headless=args.headless)
         page = new_game_page(browser, url)
-        # Visible run paints; turbo still paints but is not paced by real time.
-        fast = FastDinoEnv(page, stub_paint=False)
-        fast.set_start_speed(args.start_speed)
-        fast.set_weights(net.state_dict())
-        fast.reset()
+        live = LiveDinoEnv(page)
+        live.set_weights(net.state_dict())
+        live.set_policy(lazy=args.lazy, duck_only_bird=args.duck_only_bird)
+        live.start()
+        page.evaluate("(s) => { window.Runner.instance_.currentSpeed = s; }",
+                      float(args.start_speed))
 
-        headless = args.headless
-        target_frame_s = 1.0 / 60.0  # real-time pacing
-        total_frames = 0
-        episode_frames = 0
+        if not args.headless:
+            page.bring_to_front()
+
+        target_frame_s = 1.0 / 60.0
+        total_ticks = 0
+        episode_ticks = 0
         episode_start = time.perf_counter()
         best = 0.0
 
-        print("Dino is running. Press Ctrl+C to stop.")
+        print("Dino is running in the real game. Press Ctrl+C to stop.")
         try:
             while True:
                 t_loop = time.perf_counter()
-                res = fast.step(1)
-                total_frames += 1
-                episode_frames += 1
+                res = live.tick()
+                total_ticks += 1
+                episode_ticks += 1
                 if res["distance"] > best:
                     best = res["distance"]
 
                 if res["crashed"]:
                     wall = time.perf_counter() - episode_start
+                    air = 100.0 * res["airborneTicks"] / max(res["ticks"], 1)
                     print(f"  crashed at distance {res['distance']:.0f} "
-                          f"after {episode_frames} frames "
-                          f"({episode_frames / 60:.1f} game-s, {wall:.1f} wall-s)")
-                    fast.reset()
-                    episode_frames = 0
+                          f"after {res['ticks']} ticks "
+                          f"({res['ticks'] / 60:.1f} game-s, {wall:.1f} wall-s, "
+                          f"air {air:.1f}%, pointless jumps {res['unnecessaryJumps']}, "
+                          f"pointless ducks {res['unnecessaryDucks']})")
+                    live.reset()
+                    page.evaluate("(s) => { window.Runner.instance_.currentSpeed = s; }",
+                                  float(args.start_speed))
+                    episode_ticks = 0
                     episode_start = time.perf_counter()
 
-                if episode_frames % 600 == 0 and episode_frames > 0:
+                if episode_ticks % 600 == 0 and episode_ticks > 0:
                     print(f"  distance {res['distance']:.0f}  "
-                          f"speed {res['speed']:.1f}  frames {total_frames}")
+                          f"speed {res['speed']:.1f}  ticks {total_ticks}")
 
-                if args.max_frames and total_frames >= args.max_frames:
-                    print(f"Reached frame cap ({args.max_frames}).")
+                if args.max_frames and total_ticks >= args.max_frames:
+                    print(f"Reached tick cap ({args.max_frames}).")
                     break
 
                 if not args.turbo:
-                    # Pace the loop to real 60 Hz so the run looks natural.
                     rest = target_frame_s - (time.perf_counter() - t_loop)
                     if rest > 0:
                         time.sleep(rest)

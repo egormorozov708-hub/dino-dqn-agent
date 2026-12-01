@@ -1,19 +1,22 @@
 """Train the Dino DQN agent inside a wall-clock budget.
 
-The heavy lifting happens inside the browser: ``FastDinoEnv.rollout`` runs the
-game *and* the policy network in JavaScript, returning whole batches of
-transitions after a single round-trip. Python only performs gradient updates,
-so thousands of environment frames are processed per second.
+The agent learns on the real wayou/t-rex-runner page and controls the dino
+only with synthetic Space / ArrowDown keys. The heavy lifting happens inside
+the browser: ``FastDinoEnv.rollout`` runs the game *and* the policy network in
+JavaScript, returning whole batches of transitions after a single round-trip.
+Python only performs gradient updates, so thousands of environment frames are
+processed per second.
 
-A short curriculum raises the episode start speed over time. Birds only appear
-at speed >= 8.5, so starting faster makes the agent meet (and practise) ducks
-within the time budget instead of dying to cacti first. The ramp is quadratic
-so early training stays easy and long enough for the agent to learn to survive.
+Rewards beyond plain survival shape the visible behaviour:
+``air_waste``/``jump_waste`` discourage empty-air jumps, ``duck_waste`` /
+``duck_hold_waste`` discourage pointless crouching, and the waste distances
+make a jump/duck count as "useful" only when the matching obstacle is close.
 
 Usage:
     python train.py                     # 60-second budget (default)
     python train.py --seconds 120       # longer run
     python train.py --seconds 60 --resume
+    python train.py --mirror            # train on the offline exact mirror
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ import torch
 
 from dino_agent import DinoAgent
 from dino_env import NUM_ACTIONS, STATE_DIM, FastDinoEnv
-from dino_setup import game_server, launch_browser, new_game_page
+from dino_setup import game_url, launch_browser, new_game_page
 from playwright.sync_api import sync_playwright
 
 MODEL_PATH = Path("dino_dqn.pt")
@@ -48,11 +51,17 @@ DEFAULTS = dict(
     skip_end=1,              # frame-skip at t=budget (full 60 Hz control)
     epsilon_start=1.0,
     epsilon_end=0.05,
-    death_penalty=-1.0,      # terminal penalty (kept small: --1 is enough to avoid)
+    death_penalty=-1.0,      # terminal penalty (kept small: -1 is enough to avoid)
     alive_reward=0.1,        # per-frame reward for staying alive
     waste_penalty=-0.05,     # penalty for holding a no-op action (anti-spam)
-    duck_waste=-0.01,        # extra penalty for ducking with no bird on screen
-    jump_waste=-0.01,        # extra penalty for jumping with no obstacle on screen
+    duck_waste=-0.01,        # penalty for crouching with no low/mid bird near
+    jump_waste=-0.01,        # penalty for jumping with no useful obstacle near
+    air_waste=0.0,           # per-frame penalty for airborne time with no obstacle
+    duck_hold_waste=0.0,     # per-frame penalty for pointless crouching
+    jump_waste_dist=300.0,   # a jump is "useful" only inside this obstacle distance
+    duck_waste_dist=300.0,   # a duck is "useful" only inside this bird distance
+    air_waste_dist=300.0,    # airborne frames are charged outside this distance
+    duck_hold_dist=300.0,    # crouch frames are charged outside this bird distance
     nstep=3,                 # n-step return horizon (faster credit assignment)
     gamma=0.99,              # discount factor (used in the n-step target)
     start_speed_min=6.0,     # episode start speed sampled uniformly in
@@ -91,20 +100,38 @@ def evaluate(fast: FastDinoEnv, weights: dict, start_speed: float,
 
 def robust_eval(fast: FastDinoEnv, weights: dict, start_speed: float,
                 max_decisions: int, episodes: int = 3) -> dict:
-    """Median-of-N greedy evaluation.
+    """Median-of-N greedy evaluation with aggregated behaviour metrics.
 
     A single lucky episode is not evidence of an infinite policy, so best-model
-    selection uses several episodes and the median survival.
+    selection uses several episodes and the median survival. The behaviour
+    totals (airborne frames, pointless ducks, ...) are summed over all
+    episodes so the caller can see whether the policy plays cleanly or just
+    survives by flailing.
     """
     fast.set_start_speed(start_speed)
     fast.set_weights(weights)
     frames = []
+    air = 0
+    duck = 0
+    bad_jumps = 0
+    bad_ducks = 0
+    speed_drops = 0
+    total = 0
     for _ in range(episodes):
         res = fast.evaluate(max_decisions, 1)
         frames.append(res["frames"])
+        air += res["airborne"]
+        duck += res["duck"]
+        bad_jumps += res["unnecessaryJumps"]
+        bad_ducks += res["unnecessaryDucks"]
+        speed_drops += res["speedDrops"]
+        total += res["frames"]
     frames.sort()
     med = frames[len(frames) // 2]
-    return {"frames": med, "all": frames, "crashed": med < max_decisions}
+    return {"frames": med, "all": frames, "crashed": med < max_decisions,
+            "airborne": air, "duck": duck, "unnecessary_jumps": bad_jumps,
+            "unnecessary_ducks": bad_ducks, "speed_drops": speed_drops,
+            "total_frames": total}
 
 
 def main() -> None:
@@ -124,6 +151,16 @@ def main() -> None:
     parser.add_argument("--waste-penalty", type=float, default=DEFAULTS["waste_penalty"])
     parser.add_argument("--duck-waste", type=float, default=DEFAULTS["duck_waste"])
     parser.add_argument("--jump-waste", type=float, default=DEFAULTS["jump_waste"])
+    parser.add_argument("--air-waste", type=float, default=DEFAULTS["air_waste"])
+    parser.add_argument("--duck-hold-waste", type=float,
+                        default=DEFAULTS["duck_hold_waste"])
+    parser.add_argument("--jump-waste-dist", type=float,
+                        default=DEFAULTS["jump_waste_dist"])
+    parser.add_argument("--duck-waste-dist", type=float,
+                        default=DEFAULTS["duck_waste_dist"])
+    parser.add_argument("--mirror", action="store_true",
+                        help="use the offline exact wayou mirror instead of the "
+                             "live wayou.github.io page")
     parser.add_argument("--nstep", type=int, default=DEFAULTS["nstep"])
     parser.add_argument("--gamma", type=float, default=DEFAULTS["gamma"])
     parser.add_argument("--speed-max", type=float, default=DEFAULTS["start_speed_max"])
@@ -149,7 +186,8 @@ def main() -> None:
     if args.resume and agent.load(MODEL_PATH):
         print(f"Resumed from {MODEL_PATH} ({agent.learn_steps} prior updates).")
 
-    with game_server() as url, sync_playwright() as p:
+    url = game_url(prefer_mirror=args.mirror)
+    with sync_playwright() as p:
         browser = launch_browser(p, headless=True)
         page = new_game_page(browser, url)
         fast = FastDinoEnv(page)
@@ -157,16 +195,22 @@ def main() -> None:
         fast.set_reward(args.alive_reward, args.waste_penalty)
         fast.set_duck_waste(args.duck_waste)
         fast.set_jump_waste(args.jump_waste)
+        fast.set_air_waste(args.air_waste)
+        fast.set_duck_hold_waste(args.duck_hold_waste)
+        fast.set_waste_distances(args.jump_waste_dist, args.duck_waste_dist)
         fast.set_nstep(args.gamma, args.nstep)
 
         log_file = open(LOG_PATH, "w", newline="", encoding="utf-8")
         log_writer = csv.writer(log_file)
         log_writer.writerow(["elapsed_s", "frames", "fps", "episodes", "epsilon",
-                             "speed_hi", "mean_loss", "best_dist", "mean_dist"])
+                             "speed_hi", "mean_loss", "best_dist", "mean_dist",
+                             "airborne_pct", "duck_pct", "jumps", "ducks",
+                             "bad_jumps", "bad_ducks"])
         eval_file = open(EVAL_PATH, "w", newline="", encoding="utf-8")
         eval_writer = csv.writer(eval_file)
         eval_writer.writerow(["elapsed_s", "frames", "start_speed", "distance",
-                              "frames_survived", "crashed"])
+                              "frames_survived", "crashed", "airborne_pct",
+                              "duck_pct", "bad_jumps", "bad_ducks"])
 
         start = time.perf_counter()
         total_frames = 0
@@ -240,15 +284,22 @@ def main() -> None:
             elapsed = time.perf_counter() - start
             fps = total_frames / max(elapsed, 1e-9)
             mean_dist = total_dist / max(total_episodes, 1)
+            air_pct = 100.0 * batch["airborne"] / max(batch["frames"], 1)
+            duck_pct = 100.0 * batch["duck"] / max(batch["frames"], 1)
             log_writer.writerow([f"{elapsed:.2f}", total_frames, f"{fps:.0f}",
                                  total_episodes, f"{epsilon:.3f}", f"{speed:.2f}",
                                  f"{mean_loss:.4f}", f"{best_dist:.0f}",
-                                 f"{mean_dist:.0f}"])
+                                 f"{mean_dist:.0f}", f"{air_pct:.1f}",
+                                 f"{duck_pct:.1f}", batch["jumps"], batch["ducks"],
+                                 batch["unnecessary_jumps"],
+                                 batch["unnecessary_ducks"]])
             log_file.flush()
             print(f"[{elapsed:5.1f}s] eps={epsilon:.2f} speed={speed:.1f} "
                   f"frames={total_frames:>7,} epsd={total_episodes:>4} "
                   f"loss={mean_loss:6.3f} best={best_dist:5.0f} "
-                  f"mean={mean_dist:5.0f} fps={fps:,.0f}")
+                  f"mean={mean_dist:5.0f} air={air_pct:4.1f}% "
+                  f"badJ={batch['unnecessary_jumps']:>4} "
+                  f"badD={batch['unnecessary_ducks']:>3} fps={fps:,.0f}")
 
             if elapsed - last_eval >= DEFAULTS["eval_every"]:
                 last_eval = elapsed
@@ -257,10 +308,17 @@ def main() -> None:
                 ev = robust_eval(fast, agent.online.state_dict(), 6.0,
                                  DEFAULTS["eval_decisions"], episodes=3)
                 flag = "CRASH" if ev["crashed"] else "SURVIVED"
+                ev_air = 100.0 * ev["airborne"] / max(ev["total_frames"], 1)
+                ev_duck = 100.0 * ev["duck"] / max(ev["total_frames"], 1)
                 print(f"    eval@6.0: median={ev['frames']} frames "
-                      f"{ev['all']} {flag}")
+                      f"{ev['all']} air={ev_air:.1f}% duck={ev_duck:.1f}% "
+                      f"badJ={ev['unnecessary_jumps']} "
+                      f"badD={ev['unnecessary_ducks']} {flag}")
                 eval_writer.writerow([f"{elapsed:.2f}", total_frames,
-                                      "6.00", "", ev["frames"], ev["crashed"]])
+                                      "6.00", "", ev["frames"], ev["crashed"],
+                                      f"{ev_air:.1f}", f"{ev_duck:.1f}",
+                                      ev["unnecessary_jumps"],
+                                      ev["unnecessary_ducks"]])
                 eval_file.flush()
                 agent.save(MODEL_PATH)
                 # Keep the best-scoring greedy policy, not just the latest.
@@ -291,11 +349,19 @@ def main() -> None:
         # Final evaluation at the game's default start speed.
         final = evaluate(fast, agent.online.state_dict(), 6.0,
                          DEFAULTS["eval_decisions"], 1)
+        f_air = 100.0 * final["airborne"] / max(final["frames"], 1)
+        f_duck = 100.0 * final["duck"] / max(final["frames"], 1)
         print("\nFinal evaluation (start speed 6.0, greedy):")
         print(f"  distance ran : {final['distance']:.0f}")
         print(f"  frames alive : {final['frames']} "
               f"({final['frames'] / 60:.1f} game-seconds)")
         print(f"  crashed      : {final['crashed']}")
+        print(f"  airborne     : {f_air:.1f}% of frames")
+        print(f"  ducking      : {f_duck:.1f}% of frames")
+        print(f"  jumps        : {final['jumps']} "
+              f"(pointless {final['unnecessaryJumps']})")
+        print(f"  ducks        : {final['ducks']} "
+              f"(pointless {final['unnecessaryDucks']})")
         print(f"  model saved  : {MODEL_PATH}")
         print(f"  log          : {LOG_PATH}")
 
