@@ -38,6 +38,9 @@ def main() -> None:
                         help="greedy Q-margin before a non-nothing action is taken")
     parser.add_argument("--duck-only-bird", action="store_true",
                         help="never crouch unless the nearest obstacle is a bird")
+    parser.add_argument("--recycle-episodes", type=int, default=20,
+                        help="recreate the browser every N episodes; a headless "
+                             "page eventually stops answering page.evaluate")
     args = parser.parse_args()
 
     path = Path(args.model)
@@ -49,16 +52,23 @@ def main() -> None:
 
     url = game_url(prefer_mirror=args.mirror)
     with sync_playwright() as p:
-        browser = launch_browser(p, headless=True)
-        page = new_game_page(browser, url)
-        fast = FastDinoEnv(page)
-        fast.set_start_speed(args.start_speed)
-        fast.set_weights(net.state_dict())
-        fast.set_policy(lazy=args.lazy, duck_only_bird=args.duck_only_bird)
+        def open_env() -> tuple[object, FastDinoEnv]:
+            browser = launch_browser(p, headless=True)
+            page = new_game_page(browser, url)
+            fast = FastDinoEnv(page)
+            fast.set_start_speed(args.start_speed)
+            fast.set_weights(net.state_dict())
+            fast.set_policy(lazy=args.lazy, duck_only_bird=args.duck_only_bird)
+            return browser, fast
+
+        browser, fast = open_env()
 
         results = []
         t0 = time.perf_counter()
         for i in range(args.episodes):
+            if i and args.recycle_episodes > 0 and i % args.recycle_episodes == 0:
+                browser.close()
+                browser, fast = open_env()
             ev = fast.evaluate(args.max_frames, 1)
             results.append(ev)
             tag = "SURVIVED" if not ev["crashed"] else "crashed "

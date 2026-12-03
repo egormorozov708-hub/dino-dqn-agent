@@ -88,6 +88,14 @@ function __obstacleDist(o){
     return o ? (o.xPos - r.tRex.xPos) : Infinity;
 }
 
+// True when the nearest obstacle is a bird close enough that crouching is a
+// sensible response (not a cactus far away, not a bird long gone).
+function __duckUseful(o){
+    if (!__isBird(o)) { return false; }
+    const dx = __obstacleDist(o);
+    return dx > -60 && dx <= 300;
+}
+
 // True when an obstacle is close ahead, or currently under/just behind the
 // dino. Used to decide whether a jump is still "useful" (no empty-air jumps).
 function __obstacleNear(dist, behind){
@@ -329,6 +337,12 @@ window.__fast = {
 
         if (this.duckOnlyBird && raw === 2 && !isBird) { raw = 0; rq = q[0]; }
         if (this.lazy > 0 && raw !== 0 && rq < q[0] + this.lazy) { raw = 0; rq = q[0]; }
+        // On the ground a crouch is only useful against a bird that has to be
+        // ducked. While airborne the same key is the fast-fall control, so it
+        // stays available there.
+        if (raw === 2 && !window.Runner.instance_.tRex.jumping) {
+            if (!__duckUseful(o)) { raw = 0; rq = q[0]; }
+        }
 
         if (!this.smooth) { this.cur = raw; return raw; }
 
